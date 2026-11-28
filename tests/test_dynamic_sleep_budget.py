@@ -4,6 +4,20 @@ import unittest
 
 from pybase import exceptions
 from pybase.exceptions import RegionServerException
+from pybase.helpers import region_cache_key
+
+
+class _RegionClient(object):
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+
+
+class _Region(object):
+    """Just the two attributes _clear_retry_budget reads off a region."""
+
+    def __init__(self, host, port, region_name):
+        self.region_client = _RegionClient(host, port)
+        self.region_name = region_name
 
 
 class _Clock(object):
@@ -42,7 +56,7 @@ class TestDynamicSleepBudget(unittest.TestCase):
 
     def _attempts_until_giving_up(self, seconds_per_attempt, limit=500):
         """Drive one failing region and return how many attempts it was allowed."""
-        error = RegionServerException(host='rs1', port=16020)
+        error = RegionServerException(host='rs1', port='16020')
         for attempt in range(1, limit + 1):
             self.clock.advance(seconds_per_attempt)
             if not exceptions._dynamic_sleep(error, 'rs1'):
@@ -65,6 +79,25 @@ class TestDynamicSleepBudget(unittest.TestCase):
             self.assertIsNotNone(self._attempts_until_giving_up(seconds),
                                  'gave up never at %ss per attempt' % seconds)
 
+    def test_attempts_at_or_above_the_budget_are_abandoned(self):
+        """
+        call_timeout is configurable, so an attempt can outlast the budget itself. Any reset
+        keyed on the gap between failures restarts the episode every time once it does, which
+        is the original bug at a new threshold rather than a fix for it.
+        """
+        for seconds in (exceptions._max_episode_sec,
+                        exceptions._max_episode_sec + 1.0,
+                        exceptions._max_episode_sec * 10):
+            exceptions._exception_count.clear()
+            self.assertIsNotNone(self._attempts_until_giving_up(seconds),
+                                 'gave up never at %ss per attempt' % seconds)
+
+    def test_the_budget_holds_when_back_off_is_counted_as_elapsed_time(self):
+        """The sleep is wall-clock time too, so a fake sleep has to advance the clock."""
+        exceptions.sleep = self.clock.advance
+
+        self.assertIsNotNone(self._attempts_until_giving_up(exceptions._max_episode_sec))
+
     def test_a_fast_failure_still_gets_its_full_retry_count(self):
         """The attempt budget is what bounds a fast failure, and it is unchanged."""
         self.assertEqual(self._attempts_until_giving_up(1.0), exceptions._max_retries + 1)
@@ -76,21 +109,64 @@ class TestDynamicSleepBudget(unittest.TestCase):
         self.assertEqual(self.slept, sorted(self.slept), 'back-off must be non-decreasing')
         self.assertGreater(self.slept[-1], self.slept[0])
 
-    def test_recovery_starts_a_fresh_episode(self):
-        """A region that failed, recovered, and failed again much later is not still on trial."""
-        error = RegionServerException(host='rs1', port=16020)
+    def test_an_idle_gap_alone_does_not_restart_the_episode(self):
+        """
+        The heart of the fix. A long gap between failures is not evidence of recovery, so it
+        must not buy more retries: that is what made the previous budget unreachable, and
+        rebasing it on a larger threshold would only move the same bug.
+        """
+        error = RegionServerException(host='rs1', port='16020')
         self.clock.advance(1.0)
         exceptions._dynamic_sleep(error, 'rs1')
 
-        self.clock.advance(exceptions._max_episode_sec * 2)
+        self.clock.advance(exceptions._max_episode_sec * 100)
 
+        self.assertFalse(exceptions._dynamic_sleep(error, 'rs1'),
+                         'an idle gap must not hand the episode a fresh budget')
+
+    def test_a_success_clears_the_budget(self):
+        """Recovery is the only signal that ends an episode early, so it has to actually work."""
+        region = _Region('rs1', '16020', 'table,,1.r1')
+        error = RegionServerException(host='rs1', port='16020')
+        self.clock.advance(1.0)
+        exceptions._dynamic_sleep(error, region_cache_key('rs1', '16020'))
+        exceptions._dynamic_sleep(error, 'table,,1.r1')
+        self.assertTrue(exceptions._exception_count)
+
+        exceptions._clear_retry_budget(region)
+
+        self.assertFalse(exceptions._exception_count)
         self.assertEqual(self._attempts_until_giving_up(1.0), exceptions._max_retries + 1)
+
+    def test_clearing_one_region_leaves_another_alone(self):
+        rs1, rs2 = region_cache_key('rs1', '16020'), region_cache_key('rs2', '16020')
+        exceptions._dynamic_sleep(RegionServerException(host='rs1', port='16020'), rs1)
+        exceptions._dynamic_sleep(RegionServerException(host='rs2', port='16020'), rs2)
+
+        exceptions._clear_retry_budget(_Region('rs1', '16020', 'table,,1.r1'))
+
+        self.assertEqual([data for _, data in exceptions._exception_count], [rs2])
+
+    def test_clearing_never_touches_the_master_budget(self):
+        """MasterServerException keys its budget on None, which a nameless region would match."""
+        exceptions._dynamic_sleep(RegionServerException(host='rs1', port='16020'), None)
+
+        exceptions._clear_retry_budget(_Region('rs1', '16020', None))
+
+        self.assertEqual([data for _, data in exceptions._exception_count], [None])
+
+    def test_clearing_survives_a_region_client_without_host_details(self):
+        """Housekeeping on the success path must never turn a working request into a failure."""
+        region = _Region('rs1', '16020', 'table,,1.r1')
+        del region.region_client.host
+
+        exceptions._clear_retry_budget(region)  # must not raise
 
     def test_regions_are_budgeted_separately(self):
         """One sick region server must not spend the budget of a healthy one."""
         self._attempts_until_giving_up(60.0)
 
-        other = RegionServerException(host='rs2', port=16020)
+        other = RegionServerException(host='rs2', port='16020')
         self.clock.advance(1.0)
 
         self.assertTrue(exceptions._dynamic_sleep(other, 'rs2'))

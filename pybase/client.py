@@ -32,7 +32,8 @@ from .exceptions import (
     PyBaseException,
     RegionException,
     RegionServerException,
-    ZookeeperException
+    ZookeeperException,
+    _clear_retry_budget
 )
 from .filters import _to_filter
 from .helpers import region_cache_key
@@ -188,6 +189,7 @@ class MainClient(object):
                 dest_region = self._find_hosting_region(table, key)
                 rq = request.get_request(dest_region, key, families, filters)
                 response = dest_region.region_client._send_request(rq)
+                _clear_retry_budget(dest_region)
                 return Result(response)
             except PyBaseException as e:
                 # Reestablishes the region client so the next attempt can succeed,
@@ -269,6 +271,7 @@ class MainClient(object):
                 dest_region = self._find_hosting_region(table, key)
                 rq = rq_type(dest_region, key, values)
                 response = dest_region.region_client._send_request(rq)
+                _clear_retry_budget(dest_region)
                 return Result(response)
             except PyBaseException as e:
                 e._handle_exception(self, dest_region=dest_region)

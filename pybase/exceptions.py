@@ -307,40 +307,57 @@ def sleep_formula(x):
     return (x / 1.5)**2
 
 
-_exception_count = defaultdict(lambda: (0, time(), time()))
+_exception_count = defaultdict(lambda: (0, time()))
 _max_retries = 7
 # Wall-clock ceiling on one episode of trouble with one region.
 _max_episode_sec = 120.0
+
+
+def _clear_retry_budget(region):
+    """
+    Forget a region's failure history once a request to it has succeeded.
+
+    Recovery is the only honest evidence that an episode has ended. The gap between two
+    consecutive failures is not evidence of anything: it is dominated by how long the failing
+    attempt took to give up, so from inside `_dynamic_sleep` a recovered region and a slowly
+    failing one look identical. Resetting on that gap is what allowed the budget to restart
+    forever. See Flipboard/engineering#877.
+    """
+    if region is None:
+        return
+    client = getattr(region, 'region_client', None)
+    host, port = getattr(client, 'host', None), getattr(client, 'port', None)
+    keys = {getattr(region, 'region_name', None)}
+    if host is not None and port is not None:
+        keys.add(region_cache_key(host, port))
+    # None is MasterServerException's own key, so a region missing its name would otherwise
+    # clear the master's budget rather than its own.
+    keys.discard(None)
+    for entry in [e for e in list(_exception_count) if e[1] in keys]:
+        _exception_count.pop(entry, None)
 
 
 def _dynamic_sleep(exception, data):
     """
     Back off between retries against one region, or return False once the episode is spent.
 
-    Bounded by wall clock as well as by attempt count, because attempts alone cannot bound it.
-    A read against an unresponsive region server returns only after the client's call_timeout,
-    60 seconds by default. The previous version restarted its counter whenever the gap since
-    the last failure exceeded ~21.8s, so with a 60s gap every failure looked like the first one
-    of a fresh episode: the budget never applied and the caller retried indefinitely. The
-    counter was pinned at 1 and the sleep at 0.0s for as long as the region server stayed down.
+    Bounded by wall clock as well as by attempt count, because attempts alone cannot bound
+    something whose per-attempt latency is unbounded. A read against an unresponsive region
+    server returns only after the client's `call_timeout`, 60 seconds by default, and that is
+    configurable, so no fixed attempt count corresponds to a bounded wait.
 
-    That made the budget inverted. A region failing in 1s was abandoned after 8 attempts, while
-    one failing in 60s, the case that actually costs hours, was retried forever.
-
-    See Flipboard/engineering#877.
+    The episode is never restarted from inside here; only `_clear_retry_budget`, called when a
+    request actually succeeds, ends one early. The previous version restarted whenever the gap
+    since the last failure exceeded ~21.8s, which a 60s attempt always did, so the budget never
+    applied and the caller retried indefinitely.
     """
     my_tuple = (exception.__class__.__name__, data)
-    retries, episode_start, last_retry = _exception_count[my_tuple]
-    now = time()
-    # Only a gap longer than the whole budget counts as recovery. A shorter one is this same
-    # episode still in progress, however slowly its attempts are failing.
-    if now - last_retry > _max_episode_sec:
-        retries, episode_start = 0, now
-    if retries >= _max_retries or now - episode_start > _max_episode_sec:
+    retries, episode_start = _exception_count[my_tuple]
+    if retries >= _max_retries or time() - episode_start > _max_episode_sec:
         _exception_count.pop(my_tuple, None)
         return False
     new_sleep = sleep_formula(retries)
-    _exception_count[my_tuple] = (retries + 1, episode_start, now)
+    _exception_count[my_tuple] = (retries + 1, episode_start)
     logger.info("Sleeping for {0:.2f} seconds.".format(new_sleep))
     sleep(new_sleep)
     return True
