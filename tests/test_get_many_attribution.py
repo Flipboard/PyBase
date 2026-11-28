@@ -169,3 +169,42 @@ class TestScanRecoverySignal(unittest.TestCase):
 
         self.assertNotIn(key, exceptions._exception_count,
                          'a completed region scan is recovery')
+
+
+class TestMasterRecoverySignal(unittest.TestCase):
+    """A metadata RPC that returns is the master recovering."""
+
+    def setUp(self):
+        exceptions._exception_count.clear()
+
+    def tearDown(self):
+        exceptions._exception_count.clear()
+
+    def _client(self):
+        client = MainClient.__new__(MainClient)
+        client.secondary = False
+        client.master_client = _FakeRegionClient('m1')
+        client.master_client._send_request = lambda rq, _async=False: _ScanResponse()
+        client._create_new_region = lambda response, table: 'region'
+        return client
+
+    def test_a_successful_discovery_clears_the_master_episode(self):
+        """
+        End to end through _discover_region rather than calling the helper directly, since the
+        question is whether the call site is on the path a real lookup takes.
+        """
+        client = self._client()
+        exceptions._exception_count[('MasterServerException', None)] = (3, 0.0)
+
+        client._discover_region('table', b'key')
+
+        self.assertNotIn(('MasterServerException', None), exceptions._exception_count)
+
+    def test_a_successful_discovery_leaves_region_episodes_alone(self):
+        client = self._client()
+        region_key = ('RegionServerException', 'rs1:16020')
+        exceptions._exception_count[region_key] = (3, 0.0)
+
+        client._discover_region('table', b'key')
+
+        self.assertIn(region_key, exceptions._exception_count)
