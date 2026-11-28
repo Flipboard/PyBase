@@ -3,7 +3,7 @@ from __future__ import absolute_import, print_function, unicode_literals
 import unittest
 
 from pybase import exceptions
-from pybase.exceptions import RegionServerException
+from pybase.exceptions import MasterServerException, RegionServerException
 from pybase.helpers import region_cache_key
 
 
@@ -161,6 +161,40 @@ class TestDynamicSleepBudget(unittest.TestCase):
         del region.region_client.host
 
         exceptions._clear_retry_budget(region)  # must not raise
+
+    def test_a_successful_metadata_rpc_clears_the_master_budget(self):
+        """
+        The master budgets under None, which _clear_retry_budget will not touch, so a recovered
+        master would otherwise carry a spent episode and reject its next real failure outright.
+        """
+        exceptions._dynamic_sleep(MasterServerException('m1', '16000'), None)
+        self.assertTrue(exceptions._exception_count)
+
+        exceptions._clear_master_retry_budget()
+
+        self.assertFalse(exceptions._exception_count)
+
+    def test_clearing_the_master_leaves_regions_alone(self):
+        rs1 = region_cache_key('rs1', '16020')
+        exceptions._dynamic_sleep(RegionServerException(host='rs1', port='16020'), rs1)
+        exceptions._dynamic_sleep(MasterServerException('m1', '16000'), None)
+
+        exceptions._clear_master_retry_budget()
+
+        self.assertEqual([data for _, data in exceptions._exception_count], [rs1])
+
+    def test_a_stale_episode_is_what_clearing_prevents(self):
+        """
+        Why every success path has to signal recovery, not just get() and _mutate(): an entry
+        left behind by a healed region makes its next, unrelated failure give up immediately.
+        """
+        error = RegionServerException(host='rs1', port='16020')
+        self.clock.advance(1.0)
+        exceptions._dynamic_sleep(error, 'rs1')
+
+        self.clock.advance(exceptions._max_episode_sec * 2)
+
+        self.assertFalse(exceptions._dynamic_sleep(error, 'rs1'), 'stale episode, no retries')
 
     def test_regions_are_budgeted_separately(self):
         """One sick region server must not spend the budget of a healthy one."""

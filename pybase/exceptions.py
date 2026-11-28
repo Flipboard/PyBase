@@ -337,6 +337,18 @@ def _clear_retry_budget(region):
         _exception_count.pop(entry, None)
 
 
+def _clear_master_retry_budget():
+    """
+    Forget the master server's failure history once a metadata RPC succeeds.
+
+    The master budgets under a `data` key of None, which `_clear_retry_budget` refuses to touch
+    so that a region with no name cannot clear it by accident. Recovery of the master therefore
+    needs its own signal rather than falling out of a region's.
+    """
+    for entry in [entry for entry in list(_exception_count) if entry[1] is None]:
+        _exception_count.pop(entry, None)
+
+
 def _dynamic_sleep(exception, data):
     """
     Back off between retries against one region, or return False once the episode is spent.

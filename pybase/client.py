@@ -33,6 +33,7 @@ from .exceptions import (
     RegionException,
     RegionServerException,
     ZookeeperException,
+    _clear_master_retry_budget,
     _clear_retry_budget
 )
 from .filters import _to_filter
@@ -219,20 +220,27 @@ class MainClient(object):
         results = []
         errors = []
         tasks = []
+        # Which region issued which request. Without it a response can only be attributed to
+        # whichever region the loop above happened to leave behind.
+        task_regions = {}
         for grouped_by_region in grouped_by_server.values():
+            dest_region = next(iter(grouped_by_region.keys()))
             try:
-                dest_region = next(iter(grouped_by_region.keys()))
                 client = dest_region.region_client
                 rq = request.multi_get(grouped_by_region, families)
-                tasks.append(client._send_request(rq, _async=True))
+                task = client._send_request(rq, _async=True)
+                tasks.append(task)
+                task_regions[task] = dest_region
             except PyBaseException as e:
                 e._handle_exception(self, dest_region=dest_region)
                 errors.append(e)
-        
+
         try:
             for f in as_completed(tasks, timeout=self.call_timeout * len(grouped_by_server)):
+                task_region = task_regions.get(f)
                 try:
                     response = f.result()
+                    _clear_retry_budget(task_region)
                     for ra_result in response.regionActionResult:
                         if ra_result.exception.name != "":
                             errors.append(client._parse_exception(ra_result.exception.name,
@@ -245,7 +253,7 @@ class MainClient(object):
                                 else:
                                     results.append(Result(res_or_err))
                 except PyBaseException as e:
-                    e._handle_exception(self, dest_region=dest_region)
+                    e._handle_exception(self, dest_region=task_region)
                     errors.append(e)
         except TimeoutError:
             errors.append(e)
@@ -366,6 +374,7 @@ class MainClient(object):
             e._handle_exception(self, dest_region=cur_region)
             return self._scan_hit_region_once(previous_stop_key, table, start_key, stop_key,
                                               families, filters)
+        _clear_retry_budget(cur_region)
         return response, cur_region
 
     def _scan_region_while_more_results(self, cur_region, response):
@@ -389,6 +398,7 @@ class MainClient(object):
         rq = request.scan_request(
             cur_region, None, None, None, None, True, scanner_id)
         cur_region.region_client._send_request(rq)
+        _clear_retry_budget(cur_region)
         # Close it and return the results!
         return response_set
 
@@ -447,6 +457,7 @@ class MainClient(object):
                     self.master_client.host, self.master_client.port, secondary=self.secondary)
         # Master gave us a response. We need to run and parse the response,
         # then do all necessary work for entering it into our structures.
+        _clear_master_retry_budget()
         return self._create_new_region(response, table)
 
     def _create_new_region(self, response, table):
