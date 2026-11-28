@@ -1,6 +1,7 @@
 from __future__ import absolute_import, print_function, unicode_literals
 
 import unittest
+from unittest import mock
 
 from pybase import exceptions
 from pybase.exceptions import MasterServerException, RegionServerException
@@ -21,7 +22,7 @@ class _Region(object):
 
 
 class _Clock(object):
-    """A time source the test advances by hand, so a 60s attempt costs no wall time."""
+    """A monotonic source the test advances by hand, so a 60s attempt costs no wall time."""
 
     def __init__(self):
         self.now = 1000.0
@@ -45,13 +46,13 @@ class TestDynamicSleepBudget(unittest.TestCase):
     def setUp(self):
         self.clock = _Clock()
         self.slept = []
-        self._real_time, self._real_sleep = exceptions.time, exceptions.sleep
-        exceptions.time = self.clock
+        self._real_time, self._real_sleep = exceptions.monotonic, exceptions.sleep
+        exceptions.monotonic = self.clock
         exceptions.sleep = self.slept.append
         exceptions._exception_count.clear()
 
     def tearDown(self):
-        exceptions.time, exceptions.sleep = self._real_time, self._real_sleep
+        exceptions.monotonic, exceptions.sleep = self._real_time, self._real_sleep
         exceptions._exception_count.clear()
 
     def _attempts_until_giving_up(self, seconds_per_attempt, limit=500):
@@ -101,6 +102,24 @@ class TestDynamicSleepBudget(unittest.TestCase):
     def test_a_fast_failure_still_gets_its_full_retry_count(self):
         """The attempt budget is what bounds a fast failure, and it is unchanged."""
         self.assertEqual(self._attempts_until_giving_up(1.0), exceptions._max_retries + 1)
+
+    def test_the_deadline_ignores_a_wall_clock_jump(self):
+        """
+        An unreachable region server is exactly when an operator corrects a clock. On time() a
+        backwards step would stretch the deadline and a forwards one would cut retries short.
+        """
+        error = RegionServerException(host='rs1', port='16020')
+        self.clock.advance(1.0)
+        exceptions._dynamic_sleep(error, 'rs1')
+        before = exceptions._exception_count[('RegionServerException', 'rs1')]
+
+        with mock.patch.object(exceptions, 'time', lambda: 0.0, create=True):
+            self.clock.advance(1.0)
+            exceptions._dynamic_sleep(error, 'rs1')
+
+        after = exceptions._exception_count[('RegionServerException', 'rs1')]
+        self.assertEqual(before[1], after[1], 'the episode start must not move with the clock')
+        self.assertEqual(after[0], before[0] + 1)
 
     def test_the_sleep_still_backs_off(self):
         self._attempts_until_giving_up(1.0)

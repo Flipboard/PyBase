@@ -18,7 +18,7 @@ from __future__ import absolute_import, print_function, unicode_literals
 import logging
 from collections import defaultdict
 from threading import Lock, Semaphore
-from time import sleep, time
+from time import monotonic, sleep
 
 from builtins import str
 
@@ -307,7 +307,7 @@ def sleep_formula(x):
     return (x / 1.5)**2
 
 
-_exception_count = defaultdict(lambda: (0, time()))
+_exception_count = defaultdict(lambda: (0, monotonic()))
 _max_retries = 7
 # Wall-clock ceiling on one episode of trouble with one region.
 _max_episode_sec = 120.0
@@ -358,6 +358,10 @@ def _dynamic_sleep(exception, data):
     server returns only after the client's `call_timeout`, 60 seconds by default, and that is
     configurable, so no fixed attempt count corresponds to a bounded wait.
 
+    Measured on `monotonic`, not the wall clock: an NTP step backwards would stretch the
+    deadline and one forwards would end an episode early, and a region server being unreachable
+    is exactly the sort of incident during which clocks get corrected.
+
     The episode is never restarted from inside here; only `_clear_retry_budget`, called when a
     request actually succeeds, ends one early. The previous version restarted whenever the gap
     since the last failure exceeded ~21.8s, which a 60s attempt always did, so the budget never
@@ -365,7 +369,7 @@ def _dynamic_sleep(exception, data):
     """
     my_tuple = (exception.__class__.__name__, data)
     retries, episode_start = _exception_count[my_tuple]
-    if retries >= _max_retries or time() - episode_start > _max_episode_sec:
+    if retries >= _max_retries or monotonic() - episode_start > _max_episode_sec:
         _exception_count.pop(my_tuple, None)
         return False
     new_sleep = sleep_formula(retries)
