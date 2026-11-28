@@ -18,6 +18,7 @@ from collections import defaultdict
 
 import logging
 from builtins import str
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import as_completed
 from itertools import chain
 from threading import Condition, Lock
@@ -32,7 +33,9 @@ from .exceptions import (
     PyBaseException,
     RegionException,
     RegionServerException,
-    ZookeeperException
+    ZookeeperException,
+    _clear_master_retry_budget,
+    _clear_retry_budget
 )
 from .filters import _to_filter
 from .helpers import region_cache_key
@@ -188,6 +191,7 @@ class MainClient(object):
                 dest_region = self._find_hosting_region(table, key)
                 rq = request.get_request(dest_region, key, families, filters)
                 response = dest_region.region_client._send_request(rq)
+                _clear_retry_budget(dest_region)
                 return Result(response)
             except PyBaseException as e:
                 # Reestablishes the region client so the next attempt can succeed,
@@ -217,36 +221,47 @@ class MainClient(object):
         results = []
         errors = []
         tasks = []
+        # Which region issued which request. Without it a response can only be attributed to
+        # whichever region the loop above happened to leave behind.
+        task_regions = {}
         for grouped_by_region in grouped_by_server.values():
+            regions = list(grouped_by_region.keys())
             try:
-                dest_region = next(iter(grouped_by_region.keys()))
-                client = dest_region.region_client
                 rq = request.multi_get(grouped_by_region, families)
-                tasks.append(client._send_request(rq, _async=True))
+                task = regions[0].region_client._send_request(rq, _async=True)
+                tasks.append(task)
+                task_regions[task] = regions
             except PyBaseException as e:
-                e._handle_exception(self, dest_region=dest_region)
+                e._handle_exception(self, dest_region=regions[0])
                 errors.append(e)
-        
+
         try:
             for f in as_completed(tasks, timeout=self.call_timeout * len(grouped_by_server)):
+                regions = task_regions[f]
                 try:
                     response = f.result()
-                    for ra_result in response.regionActionResult:
+                    # HBase answers a Multi in the order the regionActions were sent, which is
+                    # the order of `regions`, so a result can be attributed to its own region.
+                    # _parse_exception stamps region_client=self onto what it builds, and that
+                    # object is what _handle_exception later purges and backs off against.
+                    for region, ra_result in zip(regions, response.regionActionResult):
+                        region_client = region.region_client
                         if ra_result.exception.name != "":
-                            errors.append(client._parse_exception(ra_result.exception.name,
-                                                                ra_result.exception.value))
-                        else:
-                            for res_or_err in ra_result.resultOrException:
-                                if res_or_err.exception.name != "":
-                                    errors.append(client._parse_exception(res_or_err.exception.name,
-                                                                        res_or_err.exception.value))
-                                else:
-                                    results.append(Result(res_or_err))
+                            errors.append(region_client._parse_exception(
+                                ra_result.exception.name, ra_result.exception.value))
+                            continue
+                        _clear_retry_budget(region)
+                        for res_or_err in ra_result.resultOrException:
+                            if res_or_err.exception.name != "":
+                                errors.append(region_client._parse_exception(
+                                    res_or_err.exception.name, res_or_err.exception.value))
+                            else:
+                                results.append(Result(res_or_err))
                 except PyBaseException as e:
-                    e._handle_exception(self, dest_region=dest_region)
+                    e._handle_exception(self, dest_region=regions[0])
                     errors.append(e)
-        except TimeoutError:
-            errors.append(e)
+        except FuturesTimeoutError as timeout:
+            errors.append(timeout)
         return results, errors
 
     def put(self, table, key, values):
@@ -269,6 +284,7 @@ class MainClient(object):
                 dest_region = self._find_hosting_region(table, key)
                 rq = rq_type(dest_region, key, values)
                 response = dest_region.region_client._send_request(rq)
+                _clear_retry_budget(dest_region)
                 return Result(response)
             except PyBaseException as e:
                 e._handle_exception(self, dest_region=dest_region)
@@ -386,6 +402,7 @@ class MainClient(object):
         rq = request.scan_request(
             cur_region, None, None, None, None, True, scanner_id)
         cur_region.region_client._send_request(rq)
+        _clear_retry_budget(cur_region)
         # Close it and return the results!
         return response_set
 
@@ -444,6 +461,7 @@ class MainClient(object):
                     self.master_client.host, self.master_client.port, secondary=self.secondary)
         # Master gave us a response. We need to run and parse the response,
         # then do all necessary work for entering it into our structures.
+        _clear_master_retry_budget()
         return self._create_new_region(response, table)
 
     def _create_new_region(self, response, table):

@@ -17,9 +17,8 @@ from __future__ import absolute_import, print_function, unicode_literals
 
 import logging
 from collections import defaultdict
-from functools import reduce
 from threading import Lock, Semaphore
-from time import sleep, time
+from time import monotonic, sleep
 
 from builtins import str
 
@@ -308,35 +307,73 @@ def sleep_formula(x):
     return (x / 1.5)**2
 
 
-_exception_count = defaultdict(lambda: (0, time()))
+_exception_count = defaultdict(lambda: (0, monotonic()))
 _max_retries = 7
-_max_sleep = sleep_formula(_max_retries)
-_max_aggregate_sleep = reduce(
-    lambda x, y: x + y, map(lambda x: sleep_formula(x), range(_max_retries)))
+# Wall-clock ceiling on one episode of trouble with one region.
+_max_episode_sec = 120.0
 
 
-# TODO: I'm not sure this function behaves as expected. Need to test further.
+def _clear_retry_budget(region):
+    """
+    Forget a region's failure history once a request to it has succeeded.
+
+    Recovery is the only honest evidence that an episode has ended. The gap between two
+    consecutive failures is not evidence of anything: it is dominated by how long the failing
+    attempt took to give up, so from inside `_dynamic_sleep` a recovered region and a slowly
+    failing one look identical. Resetting on that gap is what allowed the budget to restart
+    forever. See Flipboard/engineering#877.
+    """
+    if region is None:
+        return
+    client = getattr(region, 'region_client', None)
+    host, port = getattr(client, 'host', None), getattr(client, 'port', None)
+    keys = {getattr(region, 'region_name', None)}
+    if host is not None and port is not None:
+        keys.add(region_cache_key(host, port))
+    # None is MasterServerException's own key, so a region missing its name would otherwise
+    # clear the master's budget rather than its own.
+    keys.discard(None)
+    for entry in [e for e in list(_exception_count) if e[1] in keys]:
+        _exception_count.pop(entry, None)
+
+
+def _clear_master_retry_budget():
+    """
+    Forget the master server's failure history once a metadata RPC succeeds.
+
+    The master budgets under a `data` key of None, which `_clear_retry_budget` refuses to touch
+    so that a region with no name cannot clear it by accident. Recovery of the master therefore
+    needs its own signal rather than falling out of a region's.
+    """
+    for entry in [entry for entry in list(_exception_count) if entry[1] is None]:
+        _exception_count.pop(entry, None)
+
+
 def _dynamic_sleep(exception, data):
+    """
+    Back off between retries against one region, or return False once the episode is spent.
+
+    Bounded by wall clock as well as by attempt count, because attempts alone cannot bound
+    something whose per-attempt latency is unbounded. A read against an unresponsive region
+    server returns only after the client's `call_timeout`, 60 seconds by default, and that is
+    configurable, so no fixed attempt count corresponds to a bounded wait.
+
+    Measured on `monotonic`, not the wall clock: an NTP step backwards would stretch the
+    deadline and one forwards would end an episode early, and a region server being unreachable
+    is exactly the sort of incident during which clocks get corrected.
+
+    The episode is never restarted from inside here; only `_clear_retry_budget`, called when a
+    request actually succeeds, ends one early. The previous version restarted whenever the gap
+    since the last failure exceeded ~21.8s, which a 60s attempt always did, so the budget never
+    applied and the caller retried indefinitely.
+    """
     my_tuple = (exception.__class__.__name__, data)
-    retries, last_retry = _exception_count[my_tuple]
-    age = time() - last_retry
-    if retries >= _max_retries or age > (_max_sleep * 1.2):
-        # Should we fail or was the last retry a long time ago?
-        # My handwavy answer is if it's been less than half the
-        # time of a max sleep since you last retried, you deserve
-        # to be killed.
-        #
-        # Ex. _max_retries=7. That means you've slept for 40.44
-        # seconds already by the time you hit retries=7. If you
-        # fail again within the next 21.77/2 = 10.9 seconds I'm
-        # going to end you. Otherwise we'll restart the counter.
-        if age < _max_sleep:
-            # You should die.
-            return False
-        _exception_count.pop(my_tuple)
-        return _dynamic_sleep(exception, data)
+    retries, episode_start = _exception_count[my_tuple]
+    if retries >= _max_retries or monotonic() - episode_start > _max_episode_sec:
+        _exception_count.pop(my_tuple, None)
+        return False
     new_sleep = sleep_formula(retries)
-    _exception_count[my_tuple] = (retries + 1, time())
+    _exception_count[my_tuple] = (retries + 1, episode_start)
     logger.info("Sleeping for {0:.2f} seconds.".format(new_sleep))
     sleep(new_sleep)
     return True
