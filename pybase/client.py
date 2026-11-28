@@ -225,40 +225,40 @@ class MainClient(object):
         # whichever region the loop above happened to leave behind.
         task_regions = {}
         for grouped_by_region in grouped_by_server.values():
-            dest_region = next(iter(grouped_by_region.keys()))
+            regions = list(grouped_by_region.keys())
             try:
-                client = dest_region.region_client
                 rq = request.multi_get(grouped_by_region, families)
-                task = client._send_request(rq, _async=True)
+                task = regions[0].region_client._send_request(rq, _async=True)
                 tasks.append(task)
-                task_regions[task] = dest_region
+                task_regions[task] = regions
             except PyBaseException as e:
-                e._handle_exception(self, dest_region=dest_region)
+                e._handle_exception(self, dest_region=regions[0])
                 errors.append(e)
 
         try:
             for f in as_completed(tasks, timeout=self.call_timeout * len(grouped_by_server)):
-                task_region = task_regions[f]
-                # The responding region's own client: _parse_exception stamps region_client=self
-                # onto what it builds, so the wrong one sends _handle_exception to purge and
-                # back off against a region server that never failed.
-                region_client = task_region.region_client
+                regions = task_regions[f]
                 try:
                     response = f.result()
-                    _clear_retry_budget(task_region)
-                    for ra_result in response.regionActionResult:
+                    # HBase answers a Multi in the order the regionActions were sent, which is
+                    # the order of `regions`, so a result can be attributed to its own region.
+                    # _parse_exception stamps region_client=self onto what it builds, and that
+                    # object is what _handle_exception later purges and backs off against.
+                    for region, ra_result in zip(regions, response.regionActionResult):
+                        region_client = region.region_client
                         if ra_result.exception.name != "":
                             errors.append(region_client._parse_exception(
                                 ra_result.exception.name, ra_result.exception.value))
-                        else:
-                            for res_or_err in ra_result.resultOrException:
-                                if res_or_err.exception.name != "":
-                                    errors.append(region_client._parse_exception(
-                                        res_or_err.exception.name, res_or_err.exception.value))
-                                else:
-                                    results.append(Result(res_or_err))
+                            continue
+                        _clear_retry_budget(region)
+                        for res_or_err in ra_result.resultOrException:
+                            if res_or_err.exception.name != "":
+                                errors.append(region_client._parse_exception(
+                                    res_or_err.exception.name, res_or_err.exception.value))
+                            else:
+                                results.append(Result(res_or_err))
                 except PyBaseException as e:
-                    e._handle_exception(self, dest_region=task_region)
+                    e._handle_exception(self, dest_region=regions[0])
                     errors.append(e)
         except FuturesTimeoutError as timeout:
             errors.append(timeout)
@@ -379,7 +379,6 @@ class MainClient(object):
             e._handle_exception(self, dest_region=cur_region)
             return self._scan_hit_region_once(previous_stop_key, table, start_key, stop_key,
                                               families, filters)
-        _clear_retry_budget(cur_region)
         return response, cur_region
 
     def _scan_region_while_more_results(self, cur_region, response):

@@ -4,6 +4,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+from pybase import exceptions
 from pybase.client import MainClient
 from pybase.exceptions import RegionMovedException
 
@@ -30,6 +31,17 @@ class _FakeRegion(object):
         self.region_name = name
 
 
+class _ScanResponse(object):
+    """A scan response that reports no further results, so the continuation loop ends."""
+
+    scanner_id = 1
+    more_results_in_region = False
+    cells = []
+
+    def __init__(self):
+        self.results = []
+
+
 class _Exc(object):
     def __init__(self, name=''):
         self.name = name
@@ -43,8 +55,8 @@ class _RegionActionResult(object):
 
 
 class _Response(object):
-    def __init__(self, name):
-        self.regionActionResult = [_RegionActionResult(name)]
+    def __init__(self, *names):
+        self.regionActionResult = [_RegionActionResult(n) for n in names]
 
 
 class TestGetManyAttribution(unittest.TestCase):
@@ -77,6 +89,32 @@ class TestGetManyAttribution(unittest.TestCase):
         self.assertEqual(self.regions[b'rs2'].region_client.parsed, [],
                          'a healthy region must not be blamed for another region error')
 
+    def test_only_the_regions_that_succeeded_are_cleared(self):
+        """
+        One Multi covers every region on a server and can come back with some of them failing,
+        so RPC success is not recovery for all of them. Results line up with the regions sent.
+        """
+        from pybase import exceptions
+        first, second = _FakeRegion('rs1', b'table,,1.r1'), _FakeRegion('rs1', b'table,,2.r2')
+        second.region_client = first.region_client
+        self.client._find_hosting_region = \
+            lambda table, key: first if key == b'k1' else second
+        for region in (first, second):
+            exceptions._exception_count[('RegionServerException', region.region_name)] = (3, 0.0)
+
+        with ThreadPoolExecutor(1) as pool:
+            # The FAILING region goes first: clearing regions[0] wholesale, the bug this
+            # guards, would otherwise land on the one that actually succeeded.
+            response = _Response('SomeRegionError', '')
+            first.region_client._send_request = \
+                lambda rq, _async=False: pool.submit(lambda: response)
+            self.client.get_many('table', [b'k1', b'k2'], families={b'cf': [b'q']})
+
+        remaining = [data for _, data in exceptions._exception_count]
+        self.assertIn(first.region_name, remaining, 'a failed region must not be cleared')
+        self.assertNotIn(second.region_name, remaining,
+                         'the region that succeeded must have its budget cleared')
+
     def test_a_timeout_is_returned_as_an_error_not_raised(self):
         """
         concurrent.futures.TimeoutError is only the builtin TimeoutError from python 3.11 on, so
@@ -97,3 +135,37 @@ class TestGetManyAttribution(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestScanRecoverySignal(unittest.TestCase):
+    """Opening a scanner is not recovery; completing the region's scan is."""
+
+    def test_reopening_a_scanner_does_not_refresh_the_episode(self):
+        """
+        A continuation that keeps failing rescans the region, which reopens the scanner. If the
+        open cleared the budget, every rescan would hand the scan a fresh deadline and the
+        unbounded retry this PR removes would come straight back through the scan path.
+        """
+        client = MainClient.__new__(MainClient)
+        region = _FakeRegion('rs1', b'table,,1.r1')
+        client._find_hosting_region = lambda table, key: region
+        region.region_client._send_request = lambda rq, _async=False: _ScanResponse()
+        key = ('RegionServerException', region.region_name)
+        exceptions._exception_count[key] = (3, 0.0)
+
+        client._scan_hit_region_once(b'', 'table', b'', None, {b'cf': [b'q']}, None)
+
+        self.assertIn(key, exceptions._exception_count,
+                      'opening a scanner must not clear the episode')
+
+    def test_completing_a_region_scan_is_the_recovery_signal(self):
+        client = MainClient.__new__(MainClient)
+        region = _FakeRegion('rs1', b'table,,1.r1')
+        region.region_client._send_request = lambda rq, _async=False: _ScanResponse()
+        key = ('RegionServerException', region.region_name)
+        exceptions._exception_count[key] = (3, 0.0)
+
+        client._scan_region_while_more_results(region, _ScanResponse())
+
+        self.assertNotIn(key, exceptions._exception_count,
+                         'a completed region scan is recovery')
