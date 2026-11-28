@@ -166,11 +166,11 @@ class TestDynamicSleepBudget(unittest.TestCase):
 
         self.assertEqual([data for _, data in exceptions._exception_count], [rs2])
 
-    def test_clearing_never_touches_the_master_budget(self):
-        """MasterServerException keys its budget on None, which a nameless region would match."""
+    def test_a_nameless_region_does_not_clear_unnamed_entries(self):
+        """Without the guard a region arriving without a name matches every unnamed entry."""
         exceptions._dynamic_sleep(RegionServerException(host='rs1', port='16020'), None)
 
-        exceptions._clear_retry_budget(_Region('rs1', '16020', None))
+        exceptions._clear_retry_budget(_Region('rs9', '16020', None))
 
         self.assertEqual([data for _, data in exceptions._exception_count], [None])
 
@@ -182,25 +182,72 @@ class TestDynamicSleepBudget(unittest.TestCase):
         exceptions._clear_retry_budget(region)  # must not raise
 
     def test_a_successful_metadata_rpc_clears_the_master_budget(self):
-        """
-        The master budgets under None, which _clear_retry_budget will not touch, so a recovered
-        master would otherwise carry a spent episode and reject its next real failure outright.
-        """
-        exceptions._dynamic_sleep(MasterServerException('m1', '16000'), None)
+        exceptions._dynamic_sleep(MasterServerException('m1', '16000'),
+                                  exceptions.master_budget_key('m1', '16000'))
         self.assertTrue(exceptions._exception_count)
 
-        exceptions._clear_master_retry_budget()
+        exceptions._clear_master_retry_budget('m1', '16000')
 
         self.assertFalse(exceptions._exception_count)
+
+    def test_each_master_is_budgeted_separately(self):
+        """
+        hbase_global_client keeps one client per cluster in a single process. On a shared key a
+        healthy cluster's metadata success cleared a failing cluster's budget on every lookup,
+        which handed the failing one unlimited retries.
+        """
+        for host in ('m1', 'm2'):
+            exceptions._dynamic_sleep(MasterServerException(host, '16000'),
+                                      exceptions.master_budget_key(host, '16000'))
+
+        exceptions._clear_master_retry_budget('m1', '16000')
+
+        self.assertEqual([data for _, data in exceptions._exception_count],
+                         [exceptions.master_budget_key('m2', '16000')])
 
     def test_clearing_the_master_leaves_regions_alone(self):
         rs1 = region_cache_key('rs1', '16020')
         exceptions._dynamic_sleep(RegionServerException(host='rs1', port='16020'), rs1)
-        exceptions._dynamic_sleep(MasterServerException('m1', '16000'), None)
+        exceptions._dynamic_sleep(MasterServerException('m1', '16000'),
+                                  exceptions.master_budget_key('m1', '16000'))
 
-        exceptions._clear_master_retry_budget()
+        exceptions._clear_master_retry_budget('m1', '16000')
 
         self.assertEqual([data for _, data in exceptions._exception_count], [rs1])
+
+    def test_a_master_with_no_address_falls_back_to_the_quorum(self):
+        """
+        A master that never connected raises MasterServerException(None, None). Keying that on
+        the address raises TypeError straight out of the handler, so _recreate_master_client
+        never runs and the master can never come back.
+        """
+        key = exceptions.master_budget_key(None, None, 'zk1,zk2')
+
+        self.assertEqual(key, ('master', 'zk1,zk2'))
+        self.assertTrue(exceptions._dynamic_sleep(MasterServerException(None, None), key))
+
+    def test_the_handler_survives_a_master_with_no_address(self):
+        """The whole point: backoff and reconnection must still be reachable."""
+        error = MasterServerException(None, None)
+        client = mock.Mock(zkquorum='zk1,zk2', master_client=None)
+
+        error._handle_exception(client)  # must not raise TypeError
+
+        client._recreate_master_client.assert_called_once()
+
+    def test_recovery_clears_an_episode_opened_without_an_address(self):
+        """The outage that began with no master address is the one this recovery ends."""
+        exceptions._dynamic_sleep(MasterServerException(None, None),
+                                  exceptions.master_budget_key(None, None, 'zk1,zk2'))
+
+        exceptions._clear_master_retry_budget('m1', '16000', 'zk1,zk2')
+
+        self.assertFalse(exceptions._exception_count)
+
+    def test_a_master_key_cannot_collide_with_a_region(self):
+        """Same host and port, different roles: the namespace is what keeps them apart."""
+        self.assertNotEqual(exceptions.master_budget_key('h', '16000'),
+                            region_cache_key('h', '16000'))
 
     def test_a_stale_episode_is_what_clearing_prevents(self):
         """

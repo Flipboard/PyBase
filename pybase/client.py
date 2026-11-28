@@ -250,13 +250,19 @@ class MainClient(object):
                             errors.append(region_client._parse_exception(
                                 ra_result.exception.name, ra_result.exception.value))
                             continue
-                        _clear_retry_budget(region)
+                        # Row errors count against recovery: RegionOpeningException and its
+                        # kin arrive per row and mean the region is not serving, so a response
+                        # whose every row failed must not replenish its budget.
+                        region_failed = False
                         for res_or_err in ra_result.resultOrException:
                             if res_or_err.exception.name != "":
+                                region_failed = True
                                 errors.append(region_client._parse_exception(
                                     res_or_err.exception.name, res_or_err.exception.value))
                             else:
                                 results.append(Result(res_or_err))
+                        if not region_failed:
+                            _clear_retry_budget(region)
                 except PyBaseException as e:
                     e._handle_exception(self, dest_region=regions[0])
                     errors.append(e)
@@ -461,7 +467,8 @@ class MainClient(object):
                     self.master_client.host, self.master_client.port, secondary=self.secondary)
         # Master gave us a response. We need to run and parse the response,
         # then do all necessary work for entering it into our structures.
-        _clear_master_retry_budget()
+        _clear_master_retry_budget(self.master_client.host, self.master_client.port,
+                                   getattr(self, 'zkquorum', None))
         return self._create_new_region(response, table)
 
     def _create_new_region(self, response, table):
