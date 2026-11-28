@@ -17,7 +17,6 @@ from __future__ import absolute_import, print_function, unicode_literals
 
 import logging
 from collections import defaultdict
-from functools import reduce
 from threading import Lock, Semaphore
 from time import sleep, time
 
@@ -308,35 +307,40 @@ def sleep_formula(x):
     return (x / 1.5)**2
 
 
-_exception_count = defaultdict(lambda: (0, time()))
+_exception_count = defaultdict(lambda: (0, time(), time()))
 _max_retries = 7
-_max_sleep = sleep_formula(_max_retries)
-_max_aggregate_sleep = reduce(
-    lambda x, y: x + y, map(lambda x: sleep_formula(x), range(_max_retries)))
+# Wall-clock ceiling on one episode of trouble with one region.
+_max_episode_sec = 120.0
 
 
-# TODO: I'm not sure this function behaves as expected. Need to test further.
 def _dynamic_sleep(exception, data):
+    """
+    Back off between retries against one region, or return False once the episode is spent.
+
+    Bounded by wall clock as well as by attempt count, because attempts alone cannot bound it.
+    A read against an unresponsive region server returns only after the client's call_timeout,
+    60 seconds by default. The previous version restarted its counter whenever the gap since
+    the last failure exceeded ~21.8s, so with a 60s gap every failure looked like the first one
+    of a fresh episode: the budget never applied and the caller retried indefinitely. The
+    counter was pinned at 1 and the sleep at 0.0s for as long as the region server stayed down.
+
+    That made the budget inverted. A region failing in 1s was abandoned after 8 attempts, while
+    one failing in 60s, the case that actually costs hours, was retried forever.
+
+    See Flipboard/engineering#877.
+    """
     my_tuple = (exception.__class__.__name__, data)
-    retries, last_retry = _exception_count[my_tuple]
-    age = time() - last_retry
-    if retries >= _max_retries or age > (_max_sleep * 1.2):
-        # Should we fail or was the last retry a long time ago?
-        # My handwavy answer is if it's been less than half the
-        # time of a max sleep since you last retried, you deserve
-        # to be killed.
-        #
-        # Ex. _max_retries=7. That means you've slept for 40.44
-        # seconds already by the time you hit retries=7. If you
-        # fail again within the next 21.77/2 = 10.9 seconds I'm
-        # going to end you. Otherwise we'll restart the counter.
-        if age < _max_sleep:
-            # You should die.
-            return False
-        _exception_count.pop(my_tuple)
-        return _dynamic_sleep(exception, data)
+    retries, episode_start, last_retry = _exception_count[my_tuple]
+    now = time()
+    # Only a gap longer than the whole budget counts as recovery. A shorter one is this same
+    # episode still in progress, however slowly its attempts are failing.
+    if now - last_retry > _max_episode_sec:
+        retries, episode_start = 0, now
+    if retries >= _max_retries or now - episode_start > _max_episode_sec:
+        _exception_count.pop(my_tuple, None)
+        return False
     new_sleep = sleep_formula(retries)
-    _exception_count[my_tuple] = (retries + 1, time())
+    _exception_count[my_tuple] = (retries + 1, episode_start, now)
     logger.info("Sleeping for {0:.2f} seconds.".format(new_sleep))
     sleep(new_sleep)
     return True
