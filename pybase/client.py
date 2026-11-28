@@ -467,7 +467,8 @@ class MainClient(object):
                     self.master_client.host, self.master_client.port, secondary=self.secondary)
         # Master gave us a response. We need to run and parse the response,
         # then do all necessary work for entering it into our structures.
-        _clear_master_retry_budget(self.master_client.host, self.master_client.port)
+        _clear_master_retry_budget(self.master_client.host, self.master_client.port,
+                                   getattr(self, 'zkquorum', None))
         return self._create_new_region(response, table)
 
     def _create_new_region(self, response, table):

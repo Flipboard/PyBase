@@ -213,6 +213,7 @@ class TestMasterRecoverySignal(unittest.TestCase):
     def _client(self):
         client = MainClient.__new__(MainClient)
         client.secondary = False
+        client.zkquorum = 'zk1,zk2'
         client.master_client = _FakeRegionClient('m1')
         client.master_client.port = '16000'
         client.master_client._send_request = lambda rq, _async=False: _ScanResponse()

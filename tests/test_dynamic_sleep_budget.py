@@ -215,6 +215,35 @@ class TestDynamicSleepBudget(unittest.TestCase):
 
         self.assertEqual([data for _, data in exceptions._exception_count], [rs1])
 
+    def test_a_master_with_no_address_falls_back_to_the_quorum(self):
+        """
+        A master that never connected raises MasterServerException(None, None). Keying that on
+        the address raises TypeError straight out of the handler, so _recreate_master_client
+        never runs and the master can never come back.
+        """
+        key = exceptions.master_budget_key(None, None, 'zk1,zk2')
+
+        self.assertEqual(key, ('master', 'zk1,zk2'))
+        self.assertTrue(exceptions._dynamic_sleep(MasterServerException(None, None), key))
+
+    def test_the_handler_survives_a_master_with_no_address(self):
+        """The whole point: backoff and reconnection must still be reachable."""
+        error = MasterServerException(None, None)
+        client = mock.Mock(zkquorum='zk1,zk2', master_client=None)
+
+        error._handle_exception(client)  # must not raise TypeError
+
+        client._recreate_master_client.assert_called_once()
+
+    def test_recovery_clears_an_episode_opened_without_an_address(self):
+        """The outage that began with no master address is the one this recovery ends."""
+        exceptions._dynamic_sleep(MasterServerException(None, None),
+                                  exceptions.master_budget_key(None, None, 'zk1,zk2'))
+
+        exceptions._clear_master_retry_budget('m1', '16000', 'zk1,zk2')
+
+        self.assertFalse(exceptions._exception_count)
+
     def test_a_master_key_cannot_collide_with_a_region(self):
         """Same host and port, different roles: the namespace is what keeps them apart."""
         self.assertNotEqual(exceptions.master_budget_key('h', '16000'),

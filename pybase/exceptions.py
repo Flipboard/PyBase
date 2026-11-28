@@ -140,7 +140,9 @@ class MasterServerException(PyBaseException):
                         "Encountered an exception with the Master server. "
                         "Sleeping then reestablishing."
                     )
-                    if not _dynamic_sleep(self, master_budget_key(self.host, self.port)):
+                    budget = master_budget_key(self.host, self.port,
+                                               getattr(main_client, 'zkquorum', None))
+                    if not _dynamic_sleep(self, budget):
                         raise self
                     main_client._recreate_master_client()
             finally:
@@ -336,7 +338,7 @@ def _clear_retry_budget(region):
         _exception_count.pop(entry, None)
 
 
-def master_budget_key(host, port):
+def master_budget_key(host, port, cluster=None):
     """
     Budget key for one master server.
 
@@ -344,18 +346,27 @@ def master_budget_key(host, port):
     server's, and per master rather than process-global: `hbase_global_client` keeps a client
     per cluster in one process, so a single shared key let a healthy cluster's recovery clear
     a failing cluster's budget and hand it unlimited retries.
+
+    A master that never came up has no address, since `_discover_region` raises
+    `MasterServerException(None, None)` for it. Keying that on the address raises TypeError out
+    of the handler, before `_recreate_master_client` can run, so the master could never come
+    back. The cluster's quorum identifies it in that case.
     """
+    if host is None or port is None:
+        return ('master', cluster)
     return ('master', region_cache_key(host, port))
 
 
-def _clear_master_retry_budget(host, port):
+def _clear_master_retry_budget(host, port, cluster=None):
     """
     Forget one master server's failure history once a metadata RPC to it succeeds.
 
     Separate from `_clear_retry_budget` because a master's key is not a region's, and because
-    a region success says nothing about the master.
+    a region success says nothing about the master. Clears the quorum-keyed entry as well: an
+    episode that began while the master had no address is the same outage as this recovery.
     """
-    _exception_count.pop(('MasterServerException', master_budget_key(host, port)), None)
+    for key in {master_budget_key(host, port, cluster), master_budget_key(None, None, cluster)}:
+        _exception_count.pop(('MasterServerException', key), None)
 
 
 def _dynamic_sleep(exception, data):
