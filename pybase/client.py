@@ -18,6 +18,7 @@ from collections import defaultdict
 
 import logging
 from builtins import str
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import as_completed
 from itertools import chain
 from threading import Condition, Lock
@@ -237,26 +238,30 @@ class MainClient(object):
 
         try:
             for f in as_completed(tasks, timeout=self.call_timeout * len(grouped_by_server)):
-                task_region = task_regions.get(f)
+                task_region = task_regions[f]
+                # The responding region's own client: _parse_exception stamps region_client=self
+                # onto what it builds, so the wrong one sends _handle_exception to purge and
+                # back off against a region server that never failed.
+                region_client = task_region.region_client
                 try:
                     response = f.result()
                     _clear_retry_budget(task_region)
                     for ra_result in response.regionActionResult:
                         if ra_result.exception.name != "":
-                            errors.append(client._parse_exception(ra_result.exception.name,
-                                                                ra_result.exception.value))
+                            errors.append(region_client._parse_exception(
+                                ra_result.exception.name, ra_result.exception.value))
                         else:
                             for res_or_err in ra_result.resultOrException:
                                 if res_or_err.exception.name != "":
-                                    errors.append(client._parse_exception(res_or_err.exception.name,
-                                                                        res_or_err.exception.value))
+                                    errors.append(region_client._parse_exception(
+                                        res_or_err.exception.name, res_or_err.exception.value))
                                 else:
                                     results.append(Result(res_or_err))
                 except PyBaseException as e:
                     e._handle_exception(self, dest_region=task_region)
                     errors.append(e)
-        except TimeoutError:
-            errors.append(e)
+        except FuturesTimeoutError as timeout:
+            errors.append(timeout)
         return results, errors
 
     def put(self, table, key, values):
