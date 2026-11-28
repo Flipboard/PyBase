@@ -48,15 +48,23 @@ class _Exc(object):
         self.value = ''
 
 
-class _RegionActionResult(object):
-    def __init__(self, name):
+class _RowResult(object):
+    """One resultOrException entry: an error when named, otherwise a row that came back."""
+
+    def __init__(self, name=''):
         self.exception = _Exc(name)
-        self.resultOrException = []
+
+
+class _RegionActionResult(object):
+    def __init__(self, name, rows=()):
+        self.exception = _Exc(name)
+        self.resultOrException = [_RowResult(r) for r in rows]
 
 
 class _Response(object):
-    def __init__(self, *names):
-        self.regionActionResult = [_RegionActionResult(n) for n in names]
+    def __init__(self, *results):
+        self.regionActionResult = [r if isinstance(r, _RegionActionResult)
+                                   else _RegionActionResult(r) for r in results]
 
 
 class TestGetManyAttribution(unittest.TestCase):
@@ -114,6 +122,28 @@ class TestGetManyAttribution(unittest.TestCase):
         self.assertIn(first.region_name, remaining, 'a failed region must not be cleared')
         self.assertNotIn(second.region_name, remaining,
                          'the region that succeeded must have its budget cleared')
+
+    def test_a_region_whose_every_row_failed_is_not_cleared(self):
+        """
+        RegionOpeningException and its kin arrive per row and mean the region is not serving,
+        so a response carrying nothing but row errors is a failure dressed as a reply. Treating
+        it as recovery lets a failing bulk read replenish the budget for every other caller.
+        """
+        region = _FakeRegion('rs1', b'table,,1.r1')
+        self.client._find_hosting_region = lambda table, key: region
+        key = ('RegionServerException', region.region_name)
+        exceptions._exception_count[key] = (3, 0.0)
+
+        with ThreadPoolExecutor(1) as pool:
+            rows = ('org.apache.hadoop.hbase.exceptions.RegionOpeningException',)
+            response = _Response(_RegionActionResult('', rows))
+            region.region_client._send_request = \
+                lambda rq, _async=False: pool.submit(lambda: response)
+            _, errors = self.client.get_many('table', [b'k1'], families={b'cf': [b'q']})
+
+        self.assertIn(key, exceptions._exception_count,
+                      'a response of nothing but row errors is not recovery')
+        self.assertEqual(len(errors), 1)
 
     def test_a_timeout_is_returned_as_an_error_not_raised(self):
         """
@@ -184,6 +214,7 @@ class TestMasterRecoverySignal(unittest.TestCase):
         client = MainClient.__new__(MainClient)
         client.secondary = False
         client.master_client = _FakeRegionClient('m1')
+        client.master_client.port = '16000'
         client.master_client._send_request = lambda rq, _async=False: _ScanResponse()
         client._create_new_region = lambda response, table: 'region'
         return client
@@ -194,11 +225,12 @@ class TestMasterRecoverySignal(unittest.TestCase):
         question is whether the call site is on the path a real lookup takes.
         """
         client = self._client()
-        exceptions._exception_count[('MasterServerException', None)] = (3, 0.0)
+        key = ('MasterServerException', exceptions.master_budget_key('m1', '16000'))
+        exceptions._exception_count[key] = (3, 0.0)
 
         client._discover_region('table', b'key')
 
-        self.assertNotIn(('MasterServerException', None), exceptions._exception_count)
+        self.assertNotIn(key, exceptions._exception_count)
 
     def test_a_successful_discovery_leaves_region_episodes_alone(self):
         client = self._client()

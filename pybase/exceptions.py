@@ -140,7 +140,7 @@ class MasterServerException(PyBaseException):
                         "Encountered an exception with the Master server. "
                         "Sleeping then reestablishing."
                     )
-                    if not _dynamic_sleep(self, None):
+                    if not _dynamic_sleep(self, master_budget_key(self.host, self.port)):
                         raise self
                     main_client._recreate_master_client()
             finally:
@@ -330,23 +330,32 @@ def _clear_retry_budget(region):
     keys = {getattr(region, 'region_name', None)}
     if host is not None and port is not None:
         keys.add(region_cache_key(host, port))
-    # None is MasterServerException's own key, so a region missing its name would otherwise
-    # clear the master's budget rather than its own.
+    # A region arriving without a name would otherwise match every unnamed entry at once.
     keys.discard(None)
     for entry in [e for e in list(_exception_count) if e[1] in keys]:
         _exception_count.pop(entry, None)
 
 
-def _clear_master_retry_budget():
+def master_budget_key(host, port):
     """
-    Forget the master server's failure history once a metadata RPC succeeds.
+    Budget key for one master server.
 
-    The master budgets under a `data` key of None, which `_clear_retry_budget` refuses to touch
-    so that a region with no name cannot clear it by accident. Recovery of the master therefore
-    needs its own signal rather than falling out of a region's.
+    Namespaced rather than keyed on the bare address so it can never collide with a region
+    server's, and per master rather than process-global: `hbase_global_client` keeps a client
+    per cluster in one process, so a single shared key let a healthy cluster's recovery clear
+    a failing cluster's budget and hand it unlimited retries.
     """
-    for entry in [entry for entry in list(_exception_count) if entry[1] is None]:
-        _exception_count.pop(entry, None)
+    return ('master', region_cache_key(host, port))
+
+
+def _clear_master_retry_budget(host, port):
+    """
+    Forget one master server's failure history once a metadata RPC to it succeeds.
+
+    Separate from `_clear_retry_budget` because a master's key is not a region's, and because
+    a region success says nothing about the master.
+    """
+    _exception_count.pop(('MasterServerException', master_budget_key(host, port)), None)
 
 
 def _dynamic_sleep(exception, data):
