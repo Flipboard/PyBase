@@ -354,7 +354,15 @@ def master_budget_key(host, port, cluster=None):
     """
     if host is None or port is None:
         return ('master', cluster)
-    return ('master', region_cache_key(host, port))
+    # Formatted here rather than through `region_cache_key`, which concatenates and so needs
+    # both halves to be text. A region server's port is a string, but a master's is an int, so
+    # routing it through there raised TypeError out of `_discover_region` and broke every
+    # region lookup.
+    if isinstance(host, bytes):
+        host = host.decode('utf8')
+    if isinstance(port, bytes):
+        port = port.decode('utf8')
+    return ('master', '{0}:{1}'.format(host, port))
 
 
 def _clear_master_retry_budget(host, port, cluster=None):

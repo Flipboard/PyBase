@@ -244,6 +244,25 @@ class TestDynamicSleepBudget(unittest.TestCase):
 
         self.assertFalse(exceptions._exception_count)
 
+    def test_an_integer_port_does_not_raise(self):
+        """
+        The regression. A region server's port is a string but a master's is an int, so routing
+        it through region_cache_key, which concatenates, raised TypeError on the success path of
+        _discover_region and broke every region lookup. Production, not a corner case.
+        """
+        self.assertEqual(exceptions.master_budget_key('m1', 16000), ('master', 'm1:16000'))
+
+    def test_every_address_spelling_gives_one_key(self):
+        """
+        MasterServerException encodes str to bytes in __init__, while _discover_region passes
+        the client's raw values. The failure and the recovery must land on the same key or the
+        budget is never cleared.
+        """
+        keys = {exceptions.master_budget_key(h, p)
+                for h, p in [('m1', 16000), ('m1', '16000'), (b'm1', b'16000'), (b'm1', 16000)]}
+
+        self.assertEqual(keys, {('master', 'm1:16000')})
+
     def test_a_master_key_cannot_collide_with_a_region(self):
         """Same host and port, different roles: the namespace is what keeps them apart."""
         self.assertNotEqual(exceptions.master_budget_key('h', '16000'),
